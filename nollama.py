@@ -1511,6 +1511,68 @@ def _load_audio(file_storage):
     return audio
 
 
+class EmbedSlot:
+    """Holds a TextEmbeddingPipeline — serves /api/embed and /v1/embeddings.
+
+    NOMAD (and any RAG client) needs an embedding endpoint alongside chat. The
+    model name is exposed under a fixed alias because NOMAD looks the embedding
+    model up by name (`nomic-embed-text:v1.5`, hard-coded in its rag_service).
+    Task prefixes are NOT added here: NOMAD prepends `search_document: ` and
+    `search_query: ` itself, and double-prefixing changes the vector.
+    """
+
+    def __init__(self, device_name, device_id=None, alias="nomic-embed-text:v1.5"):
+        self.device_name = device_name
+        self.device_id = device_id or device_name
+        self.device_full = ""
+        self.pipe = None
+        self.model_name = alias
+        self.model_type = "embed"
+        self.status = "not_configured"
+        self.dim = 0
+        self.lock = threading.Lock()
+
+    def load(self, model_dir):
+        self.status = "loading"
+        print(f"  [{self.device_name}] Loading embeddings ({self.model_name})...", flush=True)
+        Pipe = getattr(ovg, "TextEmbeddingPipeline", None)
+        if Pipe is None:
+            raise RuntimeError(
+                "No TextEmbeddingPipeline in this openvino_genai build. "
+                "Upgrade to openvino-genai >= 2025.3."
+            )
+        cfg = Pipe.Config()
+        cfg.pooling_type = Pipe.PoolingType.MEAN
+        cfg.normalize = True
+        self.pipe = Pipe(str(model_dir), self.device_id, cfg)
+
+    def warmup(self):
+        vec = self.pipe.embed_documents(["warmup"])
+        self.dim = len(vec[0])
+        self.status = "ready"
+        print(f"  [{self.device_name}] Embeddings ready ({self.dim} dims)", flush=True)
+
+    @staticmethod
+    def _texte_propre(t):
+        """Drop characters the C++ tokenizer cannot take.
+
+        Text extracted from PDFs, DOCX and ZIM articles regularly carries lone UTF-16
+        surrogates (half an emoji, a truncated glyph). pybind11 cannot convert those to a
+        std::string and rejects the WHOLE batch with "incompatible function arguments", so
+        one broken character loses an entire book — or silently stalls a ZIM mid-ingestion,
+        because the batch that fails never dispatches its continuation.
+        """
+        if not isinstance(t, str):
+            t = str(t)
+        t = t.encode("utf-8", "replace").decode("utf-8", "replace")
+        return t if t.strip() else " "
+
+    def embed(self, texts):
+        propres = [self._texte_propre(t) for t in texts]
+        with self.lock:
+            return [list(map(float, v)) for v in self.pipe.embed_documents(propres)]
+
+
 class WhisperSlot:
     """Holds a WhisperPipeline for speech-to-text."""
 
@@ -1611,7 +1673,8 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 # Device slots — filled in main()
 primary = None        # main model (NPU, GPU, or CPU)
 secondary = None      # optional second model (GPU, for vision or bigger LLM)
-whisper_slot = None   # optional Whisper STT model
+whisper_slot = None
+embed_slot = None      # modele d'embedding (NOMAD / RAG)   # optional Whisper STT model
 max_dim = 768
 debug = False
 vscode_compat = False  # report a real Ollama version so VS Code accepts us
@@ -1919,6 +1982,59 @@ def health():
     return jsonify(result)
 
 
+# --- EMBED ROUTES (NOMAD) -------------------------------------------------
+def _embed_inputs(body):
+    """Accept every shape clients use: input=str|list, prompt=str (legacy Ollama)."""
+    v = body.get("input", body.get("prompt", body.get("text")))
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v]
+    return [x if isinstance(x, str) else str(x) for x in v]
+
+
+def _embed_or_error(body):
+    if not embed_slot or embed_slot.status != "ready":
+        return None, (jsonify({"error": "No embedding model loaded. Start NoLlama with "
+                                        "--embed-model-dir."}), 503)
+    texts = _embed_inputs(body)
+    if not texts:
+        return None, (jsonify({"error": "No input provided."}), 400)
+    try:
+        return embed_slot.embed(texts), None
+    except Exception as e:
+        return None, (jsonify({"error": f"Embedding failed: {e}"}), 500)
+
+
+# Ollama-shaped embedding routes on the MAIN port too, not only on the Ollama-emulation port.
+# Clients configured with a single base URL (Project NOMAD, our own portal, anything written
+# against the Ollama API) POST /api/embed there; with --ollama-port 0 that port does not exist
+# at all, so they would silently get no embeddings.
+@app.route("/api/embed", methods=["POST"])
+def openai_port_ollama_embed():
+    return ollama_embed()
+
+
+@app.route("/api/embeddings", methods=["POST"])
+def openai_port_ollama_embeddings_legacy():
+    return ollama_embeddings_legacy()
+
+
+@app.route("/v1/embeddings", methods=["POST"])
+def openai_embeddings():
+    body = request.get_json(silent=True) or {}
+    vecs, err = _embed_or_error(body)
+    if err:
+        return err
+    total = sum(len(t) for t in _embed_inputs(body)) // 4
+    return jsonify({
+        "object": "list",
+        "model": body.get("model") or embed_slot.model_name,
+        "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vecs)],
+        "usage": {"prompt_tokens": total, "total_tokens": total},
+    })
+
+
 @app.route("/v1/models", methods=["GET"])
 def list_models():
     data = []
@@ -1930,6 +2046,13 @@ def list_models():
                 "created": 0,
                 "owned_by": f"local-{slot.device_name.lower()}",
             })
+    if embed_slot and embed_slot.status == "ready":
+        data.append({
+            "id": embed_slot.model_name,
+            "object": "model",
+            "created": 0,
+            "owned_by": f"local-{embed_slot.device_name.lower()}",
+        })
     if whisper_slot and whisper_slot.status == "ready":
         data.append({
             "id": f"whisper@{whisper_slot.device_name}",
@@ -2207,6 +2330,33 @@ def ollama_version():
     return jsonify({"version": version})
 
 
+@ollama_app.route("/api/embed", methods=["POST"])
+def ollama_embed():
+    body = request.get_json(silent=True) or {}
+    t0 = time.time()
+    vecs, err = _embed_or_error(body)
+    if err:
+        return err
+    took = int((time.time() - t0) * 1e9)
+    return jsonify({
+        "model": body.get("model") or embed_slot.model_name,
+        "embeddings": vecs,
+        "total_duration": took,
+        "load_duration": 0,
+        "prompt_eval_count": sum(len(t) for t in _embed_inputs(body)) // 4,
+    })
+
+
+@ollama_app.route("/api/embeddings", methods=["POST"])
+def ollama_embeddings_legacy():
+    """Pre-0.3 single-vector shape, still used by some clients."""
+    body = request.get_json(silent=True) or {}
+    vecs, err = _embed_or_error(body)
+    if err:
+        return err
+    return jsonify({"embedding": vecs[0]})
+
+
 @ollama_app.route("/api/tags", methods=["GET"])
 def ollama_tags():
     models = []
@@ -2222,6 +2372,17 @@ def ollama_tags():
                     "quantization_level": "int4",
                 },
             })
+    if embed_slot and embed_slot.status == "ready":
+        models.append({
+            "name": embed_slot.model_name,
+            "model": embed_slot.model_name,
+            "size": 0,
+            "details": {
+                "family": "nomic-bert",
+                "parameter_size": "137M",
+                "quantization_level": "F16",
+            },
+        })
     return jsonify({"models": models})
 
 
@@ -2856,6 +3017,12 @@ def parse_args():
                    help="Ollama API port (default: 11434, 0 to disable)")
     p.add_argument("--max-dim", type=int, default=768,
                    help="Max image dimension before resize (default: 768)")
+    p.add_argument("--embed-model-dir", default=None,
+                   help="Text-embedding model dir (OpenVINO IR) served on /api/embed and /v1/embeddings")
+    p.add_argument("--embed-device", default="CPU",
+                   help="Device for the embedding model: CPU, GPU or NPU (default: CPU)")
+    p.add_argument("--embed-name", default="nomic-embed-text:v1.5",
+                   help="Name the embedding model is advertised under (default: nomic-embed-text:v1.5)")
     p.add_argument("--whisper-dir", default=None,
                    help="Whisper model directory for speech-to-text (enables /v1/audio/transcriptions)")
     p.add_argument("--whisper-device", default="CPU",
@@ -2899,7 +3066,7 @@ def parse_args():
 
 
 def main():
-    global primary, secondary, whisper_slot, max_dim, debug, vscode_compat
+    global primary, secondary, whisper_slot, max_dim, debug, vscode_compat, embed_slot
     global PROMPT_CACHE, PROMPT_CACHE_GB, PREWARM_FILE, OFFLOAD_RATIO
 
     args = parse_args()
@@ -3015,6 +3182,17 @@ def main():
             secondary = DeviceSlot("GPU", _id_of("GPU"))
             all_slots.append(secondary)
 
+    if args.embed_model_dir:
+        if not os.path.isdir(args.embed_model_dir):
+            print(f"ERROR: Embedding model directory not found: {args.embed_model_dir}")
+            sys.exit(1)
+        embed_device = args.embed_device.upper()
+        if embed_device not in devices and embed_device != "CPU":
+            print(f"WARNING: Embedding device {embed_device} not available, falling back to CPU.")
+            embed_device = "CPU"
+        embed_slot = EmbedSlot(embed_device, _id_of(embed_device), args.embed_name)
+        all_slots.append(embed_slot)
+
     if args.whisper_dir:
         whisper_device = args.whisper_device.upper()
         if whisper_device not in devices and whisper_device != "CPU":
@@ -3056,6 +3234,15 @@ def main():
             daemon=True,
         )
         threads.append(t2)
+
+    if embed_slot:
+        te = threading.Thread(
+            target=_load_in_background,
+            args=(embed_slot, args.embed_model_dir, devices, args.port,
+                  args.ollama_port, all_slots),
+            daemon=True,
+        )
+        threads.append(te)
 
     if whisper_slot:
         tw = threading.Thread(
