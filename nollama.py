@@ -195,7 +195,7 @@ def parse_messages(messages, max_dim):
 
     for msg in messages:
         role = msg.get("role", "user")
-        content = msg.get("content", "")
+        content = msg.get("content") or ""
 
         if isinstance(content, str):
             text_parts.append(content)
@@ -705,6 +705,13 @@ _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _FUNCTION_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)</function>", re.DOTALL)
 _PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL)
 
+# Variante observee sur Qwen3-30B-A3B-Instruct-2507 (2026-08-21) : la balise
+# d'ouverture perd son prefixe « function= » et devient <NOM_OUTIL>, le reste du
+# bloc restant strictement conforme (parametres et fermeture </function> corrects).
+# On ne l'accepte que si NOM_OUTIL correspond a un outil reellement declare dans
+# la requete, pour ne jamais confondre avec de la prose ou du balisage ordinaire.
+_BARE_FUNCTION_RE = re.compile(r"<([A-Za-z_][\w.\-]*)\s*>(.*?)</(?:function|\1)>", re.DOTALL)
+
 # Other model families emit their own native tool-call syntax. A small model
 # often ignores our Qwen3-Coder system prompt and falls back to whatever it was
 # trained on, so we recognize those too:
@@ -955,6 +962,16 @@ def parse_tool_calls(text, tools):
                     args[k] = _coerce_value(v, param_types.get(name, {}).get(k, "string"))
                 add(name, args)
             else:
+                # Repli : balise d'ouverture sans « function= » (cf. _BARE_FUNCTION_RE)
+                m2 = _BARE_FUNCTION_RE.search(block)
+                if m2 and m2.group(1) in param_types:
+                    name = m2.group(1).strip()
+                    args = {}
+                    for k, v in _PARAM_RE.findall(m2.group(2)):
+                        k = k.strip()
+                        args[k] = _coerce_value(v, param_types.get(name, {}).get(k, "string"))
+                    add(name, args)
+                    continue
                 # JSON inside <tool_call> (Hermes / Qwen2.5 style)
                 try:
                     obj = json.loads(block)
