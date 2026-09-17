@@ -2119,7 +2119,11 @@ def _embed_inputs(body):
 
 
 def _embed_or_error(body):
-    if not embed_slot or embed_slot.status != "ready":
+    # Un relais (PROXY) en "loading"/"error" retente a la demande : embed() remet "ready"
+    # des que le serveur distant repond. Sans ca, une sonde ratee au demarrage (8005 pas
+    # encore pret quand 8004 se lance) laissait le relais en 503 jusqu au prochain restart.
+    relais = embed_slot is not None and getattr(embed_slot, "device_name", "") == "PROXY"
+    if not embed_slot or (embed_slot.status != "ready" and not relais):
         return None, (jsonify({"error": "No embedding model loaded. Start NoLlama with "
                                         "--embed-model-dir."}), 503)
     texts = _embed_inputs(body)
