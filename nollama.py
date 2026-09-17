@@ -29,6 +29,7 @@ import socket
 import sys
 import time
 import threading
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -1521,7 +1522,8 @@ class EmbedSlot:
     `search_query: ` itself, and double-prefixing changes the vector.
     """
 
-    def __init__(self, device_name, device_id=None, alias="nomic-embed-text:v1.5"):
+    def __init__(self, device_name, device_id=None, alias="nomic-embed-text:v1.5",
+                 threads=0, max_length=None):
         self.device_name = device_name
         self.device_id = device_id or device_name
         self.device_full = ""
@@ -1530,7 +1532,18 @@ class EmbedSlot:
         self.model_type = "embed"
         self.status = "not_configured"
         self.dim = 0
+        self.threads = int(threads or 0)
+        self.max_length = int(max_length) if max_length else None
+        self.last_used = time.time()
         self.lock = threading.Lock()
+
+    def unload(self):
+        """No-op: the embedder is small (270 MB) and reloading it costs a second of
+        latency on the next RAG batch for no memory worth reclaiming. Defined only so
+        the idle watchdog, which calls unload() on every ready slot, does not crash on
+        an embedding slot (it would raise AttributeError before this).
+        """
+        return
 
     def load(self, model_dir):
         self.status = "loading"
@@ -1544,7 +1557,24 @@ class EmbedSlot:
         cfg = Pipe.Config()
         cfg.pooling_type = Pipe.PoolingType.MEAN
         cfg.normalize = True
-        self.pipe = Pipe(str(model_dir), self.device_id, cfg)
+        # max_length borne le PIRE cas, pas le cas courant. Sans lui la pipeline ne
+        # tronque pas du tout : un morceau de texte dense (code, base64, CJK) qui
+        # depasse le cap en caracteres du client part a plusieurs milliers de jetons,
+        # et le cout de l'attention est quadratique — un seul morceau peut bloquer le
+        # verrou plusieurs dizaines de secondes. Mesure du 16/09 : 8 morceaux de 4506
+        # jetons = 34 s, contre 6,7 s pour les 8 morceaux de ~1040 jetons que NOMAD
+        # envoie reellement. Regler max_length ne coute rien sur la charge reelle
+        # (6,68 s contre 6,69 s) et supprime la queue de distribution.
+        if self.max_length:
+            cfg.max_length = self.max_length
+        props = {}
+        if self.threads:
+            # Par defaut OpenVINO applique PERFORMANCE_HINT=LATENCY, qui n'ouvre que
+            # ~6 fils sur ce CPU hybride (6 P-cores). Mesure du 16/09 sur la charge
+            # reelle de NOMAD : 1044 jet/s par defaut, 1255 a 16 fils, 1378 a 12 fils.
+            # 12 laisse en plus 4 coeurs au reste de la machine.
+            props["INFERENCE_NUM_THREADS"] = int(self.threads)
+        self.pipe = Pipe(str(model_dir), self.device_id, cfg, **props)
 
     def warmup(self):
         vec = self.pipe.embed_documents(["warmup"])
@@ -1569,8 +1599,97 @@ class EmbedSlot:
 
     def embed(self, texts):
         propres = [self._texte_propre(t) for t in texts]
+        self.last_used = time.time()
         with self.lock:
             return [list(map(float, v)) for v in self.pipe.embed_documents(propres)]
+
+    @property
+    def info(self):
+        return {"status": self.status, "model": self.model_name,
+                "type": self.model_type, "device": self.device_full,
+                "dims": self.dim, "threads": self.threads or "defaut",
+                "max_length": self.max_length or "illimite"}
+
+
+class RemoteEmbedSlot:
+    """Meme interface qu'EmbedSlot, mais les vecteurs viennent d'un AUTRE processus.
+
+    Pourquoi : l'embedder CPU et le LLM iGPU vivaient dans le meme processus. Quand
+    l'iGPU se bloque (CL_OUT_OF_RESOURCES, cf. docs/IGPU-PANNES-GPU-HANG.md de
+    nomad-plus), le fil qui attend le GPU tourne en attente active a 100 % d'un coeur
+    — mesure du 16/09 : tid 1976131 a 98 % pendant 2,5 min sur une requete de
+    keepalive de 1 jeton — et un `stop`/`start` pour debloquer le GPU tue aussi
+    l'indexation RAG en cours. Un embedder separe survit au redemarrage du LLM, et
+    reciproquement.
+
+    Cote client rien ne change : NOMAD garde UNE seule URL (ai.remoteOllamaUrl) pour
+    le chat ET les embeddings ; c'est NoLlama qui relaie /api/embed vers 127.0.0.1.
+    """
+
+    def __init__(self, url, alias="nomic-embed-text:v1.5", timeout=300):
+        self.url = url.rstrip("/")
+        self.device_name = "PROXY"
+        self.device_id = "PROXY"
+        self.device_full = f"embedder separe {self.url}"
+        self.model_name = alias
+        self.model_type = "embed"
+        self.status = "not_configured"
+        self.dim = 0
+        self.timeout = timeout
+        self.last_used = time.time()
+        self.lock = threading.Lock()   # jamais pris : le serveur distant serialise
+
+    def unload(self):
+        return
+
+    def load(self, model_dir=None):
+        """Attend que l'embedder distant reponde. N'echoue PAS si l'attente expire :
+        le statut reste 'loading' et la premiere requete reessaiera. Un embedder
+        parti en vacances ne doit pas empecher la voix de la maison de demarrer.
+        """
+        self.status = "loading"
+        print(f"  [PROXY] Embeddings deleguees a {self.url} ...", flush=True)
+        fin = time.time() + 120
+        while time.time() < fin:
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=5) as r:
+                    if json.loads(r.read().decode("utf-8")).get("status") in ("ready", "loading"):
+                        return
+            except Exception:
+                pass
+            time.sleep(2)
+        print(f"  [PROXY] {self.url} ne repond pas encore — on reessaiera a la demande.",
+              flush=True)
+
+    def warmup(self):
+        try:
+            self.dim = len(self.embed(["warmup"])[0])
+            self.status = "ready"
+            print(f"  [PROXY] Embeddings pretes ({self.dim} dims, via {self.url})", flush=True)
+        except Exception as e:
+            self.status = "error"
+            print(f"  [PROXY] Embedder injoignable: {e}", flush=True)
+
+    def embed(self, texts):
+        self.last_used = time.time()
+        corps = json.dumps({"model": self.model_name, "input": list(texts)}).encode("utf-8")
+        req = urllib.request.Request(
+            self.url + "/api/embed", data=corps,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        vecs = data.get("embeddings")
+        if vecs is None and isinstance(data.get("data"), list):
+            vecs = [d["embedding"] for d in data["data"]]
+        if vecs is None:
+            raise RuntimeError(f"reponse inattendue de l'embedder: {str(data)[:200]}")
+        self.status = "ready"
+        return vecs
+
+    @property
+    def info(self):
+        return {"status": self.status, "model": self.model_name,
+                "type": self.model_type, "device": self.device_full}
 
 
 class WhisperSlot:
@@ -1692,6 +1811,10 @@ def overall_status():
     """Ready when all configured devices are ready."""
     slots = [s for s in (primary, secondary) if s and s.status != "not_configured"]
     if not slots:
+        # Instance --embed-only : aucun LLM, mais elle sert quand meme. Sans ce repli
+        # /health repondrait "not_configured" et le proxy la croirait morte.
+        if embed_slot and embed_slot.status != "not_configured":
+            return "ready" if embed_slot.status == "ready" else embed_slot.status
         return "not_configured"
     # If ANY slot is ready or idle_unloaded (will reload on demand), we can
     # serve requests. A dead secondary shouldn't kill the primary.
@@ -1979,6 +2102,8 @@ def health():
               }}
     if whisper_slot and whisper_slot.status != "not_configured":
         result["whisper"] = whisper_slot.info
+    if embed_slot and embed_slot.status != "not_configured":
+        result["embed"] = embed_slot.info
     return jsonify(result)
 
 
@@ -3023,6 +3148,22 @@ def parse_args():
                    help="Device for the embedding model: CPU, GPU or NPU (default: CPU)")
     p.add_argument("--embed-name", default="nomic-embed-text:v1.5",
                    help="Name the embedding model is advertised under (default: nomic-embed-text:v1.5)")
+    p.add_argument("--embed-threads", type=int, default=0,
+                   help="INFERENCE_NUM_THREADS for the embedding model (0 = OpenVINO default, "
+                        "which is the LATENCY hint and uses only the P-cores). 12 measured best "
+                        "on a Core Ultra 9 285H: +32%% over the default, 4 cores left to the rest.")
+    p.add_argument("--embed-max-length", type=int, default=0,
+                   help="Truncate embedding inputs to this many tokens (0 = no truncation). "
+                        "Bounds the worst case: attention is quadratic, so one pathological "
+                        "chunk can hold the embedding lock for tens of seconds.")
+    p.add_argument("--embed-url", default=None,
+                   help="Delegate embeddings to a SEPARATE NoLlama instance "
+                        "(e.g. http://127.0.0.1:8006). /api/embed, /api/embeddings and "
+                        "/v1/embeddings are proxied there, so clients keep one base URL "
+                        "while the embedder survives a restart of the LLM — and vice versa.")
+    p.add_argument("--embed-only", action="store_true",
+                   help="Serve ONLY the embedding model: no LLM is loaded and --model-dir is "
+                        "ignored. This is what nollama-embed.service runs.")
     p.add_argument("--whisper-dir", default=None,
                    help="Whisper model directory for speech-to-text (enables /v1/audio/transcriptions)")
     p.add_argument("--whisper-device", default="CPU",
@@ -3161,7 +3302,10 @@ def main():
         sys.exit(1)
 
     # 4. Verify model directories
-    if not os.path.isdir(model_dir):
+    if args.embed_only and not (args.embed_model_dir or args.embed_url):
+        print("ERROR: --embed-only needs --embed-model-dir (or --embed-url).")
+        sys.exit(1)
+    if not args.embed_only and not os.path.isdir(model_dir):
         print(f"ERROR: Model directory not found: {model_dir}")
         sys.exit(1)
     if args.gpu_model_dir and not os.path.isdir(args.gpu_model_dir):
@@ -3172,8 +3316,12 @@ def main():
         sys.exit(1)
 
     # 5. Create device slots
-    primary = DeviceSlot(device, _id_of(device))
-    all_slots = [primary]
+    if args.embed_only:
+        primary = None
+        all_slots = []
+    else:
+        primary = DeviceSlot(device, _id_of(device))
+        all_slots = [primary]
 
     if args.gpu_model_dir:
         if "GPU" not in devices:
@@ -3182,7 +3330,11 @@ def main():
             secondary = DeviceSlot("GPU", _id_of("GPU"))
             all_slots.append(secondary)
 
-    if args.embed_model_dir:
+    if args.embed_url:
+        # Le modele n'est pas charge ici : on relaie vers l'instance dediee.
+        embed_slot = RemoteEmbedSlot(args.embed_url, args.embed_name)
+        all_slots.append(embed_slot)
+    elif args.embed_model_dir:
         if not os.path.isdir(args.embed_model_dir):
             print(f"ERROR: Embedding model directory not found: {args.embed_model_dir}")
             sys.exit(1)
@@ -3190,7 +3342,9 @@ def main():
         if embed_device not in devices and embed_device != "CPU":
             print(f"WARNING: Embedding device {embed_device} not available, falling back to CPU.")
             embed_device = "CPU"
-        embed_slot = EmbedSlot(embed_device, _id_of(embed_device), args.embed_name)
+        embed_slot = EmbedSlot(embed_device, _id_of(embed_device), args.embed_name,
+                               threads=args.embed_threads,
+                               max_length=args.embed_max_length)
         all_slots.append(embed_slot)
 
     if args.whisper_dir:
@@ -3219,12 +3373,13 @@ def main():
         print("  Ollama API:     disabled", flush=True)
 
     threads = []
-    t = threading.Thread(
-        target=_load_in_background,
-        args=(primary, model_dir, devices, args.port, args.ollama_port, all_slots),
-        daemon=True,
-    )
-    threads.append(t)
+    if primary:
+        t = threading.Thread(
+            target=_load_in_background,
+            args=(primary, model_dir, devices, args.port, args.ollama_port, all_slots),
+            daemon=True,
+        )
+        threads.append(t)
 
     if secondary:
         t2 = threading.Thread(
@@ -3238,7 +3393,7 @@ def main():
     if embed_slot:
         te = threading.Thread(
             target=_load_in_background,
-            args=(embed_slot, args.embed_model_dir, devices, args.port,
+            args=(embed_slot, args.embed_model_dir or args.embed_url, devices, args.port,
                   args.ollama_port, all_slots),
             daemon=True,
         )
