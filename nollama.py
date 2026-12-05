@@ -883,6 +883,18 @@ def _tool_calls_to_text(tool_calls):
     return "\n".join(blocks)
 
 
+def _flatten_text(content):
+    """Contenu OpenAI en blocs ([{type: text, text}, ...], ce qu envoient Claude Code via un
+    traducteur, ou les clients récents) → un seul texte. Une chaîne est rendue telle quelle."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return str(content)
+
+
 def prepare_messages_for_tools(messages, tools):
     """Normalize OpenAI messages for a tool-enabled turn.
 
@@ -900,7 +912,7 @@ def prepare_messages_for_tools(messages, tools):
         content = msg.get("content")
 
         if role == "system":
-            sys_text = content if isinstance(content, str) else (content or "")
+            sys_text = _flatten_text(content)
             if tool_prompt and not injected:
                 sys_text = (sys_text + "\n\n" + tool_prompt).strip()
                 injected = True
@@ -909,13 +921,13 @@ def prepare_messages_for_tools(messages, tools):
 
         if role == "assistant" and msg.get("tool_calls"):
             rendered = _tool_calls_to_text(msg["tool_calls"])
-            base = content if isinstance(content, str) and content else ""
+            base = _flatten_text(content)
             out.append({"role": "assistant", "content": (base + "\n" + rendered).strip()})
             continue
 
         if role == "tool":
             name = msg.get("name", "")
-            result = content if isinstance(content, str) else json.dumps(content)
+            result = _flatten_text(content) if isinstance(content, (str, list)) else json.dumps(content)
             tag = f' name="{name}"' if name else ""
             out.append({"role": "user",
                         "content": f"<tool_response{tag}>\n{result}\n</tool_response>"})
