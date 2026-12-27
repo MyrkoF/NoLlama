@@ -47,7 +47,7 @@ import openvino as ov
 import openvino_genai as ovg
 from flask import Flask, Response, jsonify, request, render_template
 from PIL import Image
-from werkzeug.serving import ThreadedWSGIServer
+from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 try:
     import soundfile as sf
 except ImportError:
@@ -2975,8 +2975,24 @@ class _ExclusiveThreadedWSGIServer(ThreadedWSGIServer):
         super().server_bind()
 
 
+class _IdleTimeoutRequestHandler(WSGIRequestHandler):
+    """Ferme une connexion restee muette (MyrkoF/system#36, 27/12/2026).
+
+    Le serveur threade de Werkzeug parle HTTP/1.1 : chaque connexion gardee
+    ouverte par un client occupe un fil et un descripteur, sans limite de
+    duree. Un client qui ouvre une connexion par appel sans la refermer
+    (constate avec cognee : 22 connexions pour un document) finit par epuiser
+    les descripteurs -> "Too many open files", plus aucune reponse (panne du
+    21/12/2026 a 1019 connexions). Ce delai ne borne que l attente du
+    prochain octet du client, pas la duree d une generation.
+    """
+    timeout = 300
+
+
 def _serve_app(flask_app, port):
-    server = _ExclusiveThreadedWSGIServer("0.0.0.0", port, flask_app)
+    server = _ExclusiveThreadedWSGIServer(
+        "0.0.0.0", port, flask_app, handler=_IdleTimeoutRequestHandler
+    )
     try:
         server.serve_forever()
     finally:
