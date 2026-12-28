@@ -2256,6 +2256,36 @@ def audio_transcriptions():
     return jsonify({"text": text})
 
 
+def apply_response_format(gen, rf, tools_active=False):
+    """OpenAI `response_format` -> constrained decoding (StructuredOutputConfig).
+
+    `json_object` constrains the output to a JSON object, `json_schema` to the
+    given schema: the reply is raw JSON, never wrapped in a Markdown fence.
+    Returns an error message, or None. Ignored on a tool-calling turn (tool
+    calls have their own output format).
+    """
+    if not isinstance(rf, dict):
+        return None
+    kind = rf.get("type")
+    if kind in (None, "text") or tools_active:
+        return None
+    if kind == "json_object":
+        schema = {"type": "object"}
+    elif kind == "json_schema":
+        spec = rf.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        if not isinstance(schema, dict):
+            return "response_format.json_schema.schema is required"
+    else:
+        return f"Unsupported response_format type: {kind!r}"
+    try:
+        gen.structured_output_config = ovg.StructuredOutputConfig(
+            json_schema=json.dumps(schema))
+    except Exception as e:
+        return f"Invalid response_format schema: {e}"
+    return None
+
+
 @app.route("/v1/chat/completions", methods=["POST"])
 def chat_completions():
     if overall_status() != "ready":
@@ -2336,6 +2366,9 @@ def chat_completions():
                     repetition=body.get("repetition_penalty"),
                     frequency=body.get("frequency_penalty"),
                     presence=body.get("presence_penalty"))
+    rf_error = apply_response_format(gen, body.get("response_format"), tools_active)
+    if rf_error:
+        return openai_error(rf_error)
 
     completion_id = make_id()
     created = int(time.time())
